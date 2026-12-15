@@ -1,7 +1,25 @@
+# 国内镜像源：官方 deb/pypi 在境内拉包很慢
+ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple/
+
 # ==================== Build Stage ====================
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
+
+ARG APT_MIRROR
+ARG PIP_INDEX
 
 WORKDIR /app
+
+# 切换 Debian apt 源为清华镜像（兼容 .sources 与 .list 两种格式）
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    if [ -f /etc/apt/sources.list ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi; \
+    pip config set global.index-url "${PIP_INDEX}"; \
+    pip config set global.trusted-host "$(echo "${PIP_INDEX}" | sed -E 's|https?://([^/]+).*|\1|')"
 
 # Install system deps needed for pip install
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,12 +28,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir --timeout 120 --retries 5 --user -r requirements.txt
 
 # ==================== Runtime Stage ====================
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
+
+ARG APT_MIRROR
 
 WORKDIR /app
+
+# 切换 Debian apt 源为清华镜像（兼容 .sources 与 .list 两种格式）
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    if [ -f /etc/apt/sources.list ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi
 
 # Install runtime system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

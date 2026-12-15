@@ -1,7 +1,10 @@
 services:
   omnicore:
-    build: .
+    build:
+      context: .
+      pull: false
     image: omnicore-platform
+    pull_policy: build
     container_name: omnicore
     restart: unless-stopped
     ports:
@@ -26,7 +29,8 @@ services:
       - app-net
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
+    pull_policy: missing
     container_name: omnicore-redis
     restart: unless-stopped
     volumes:
