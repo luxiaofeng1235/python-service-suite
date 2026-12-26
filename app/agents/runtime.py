@@ -54,6 +54,7 @@ class AgentStep:
     success: bool = True
     usage: dict[str, JsonValue] = field(default_factory=dict)
     data: dict[str, JsonValue] | None = None
+    tool_arguments: dict[str, JsonValue] = field(default_factory=dict)
 
 
 class AgentRunner(Protocol):
@@ -156,21 +157,11 @@ class FunctionCallingRunner:
                 return
             for call in calls:
                 yield AgentStep("tool_start", tool_name=call.function.name, tool_call_id=call.id)
-                result, success = await self._execute(call)
-                message = LLMMessage(
-                    role="tool",
-                    name=call.function.name,
-                    tool_call_id=call.id,
-                    content=json.dumps(result, ensure_ascii=False, allow_nan=False),
-                )
-                messages.append(message)
-                yield AgentStep(
-                    "tool_end",
-                    message=message,
-                    tool_name=call.function.name,
-                    tool_call_id=call.id,
-                    success=success,
-                )
+                step = await self.execute_tool(call)
+                if step.message is None:
+                    raise AppException(msg="工具结果消息缺失")
+                messages.append(step.message)
+                yield step
 
     @staticmethod
     def _complete_calls(fragments: dict[int, dict[str, str]]) -> list[ToolCall]:
@@ -189,27 +180,41 @@ class FunctionCallingRunner:
             raise AppException(msg="Agent 返回了重复的工具调用标识")
         return calls
 
-    async def _execute(self, call: ToolCall) -> tuple[JsonValue, bool]:
-        """只执行已注册函数，参数经校验并受超时约束。"""
+    async def execute_tool(self, call: ToolCall) -> AgentStep:
+        """模型调用与已校验的任务计划共用工具执行、超时和结果封装。"""
         tool = self.tools.get(call.function.name)
-        if tool is None:
-            return {"ok": False, "error": "该工具未开放"}, False
+        arguments: dict[str, JsonValue] = {}
+        error: str | None = None
         try:
+            if tool is None:
+                raise AppException(msg="该工具未开放")
             parameters = tool.parameters.model_validate_json(call.function.arguments)
+            arguments = parameters.model_dump(mode="json")
             async with asyncio.timeout(settings.AGENT_TOOL_TIMEOUT):
                 result = await tool.handler(**parameters.model_dump())
-            # 在返回模型前确认工具结果可安全编码为 JSON。
-            if len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode()) > 60000:
-                return {"ok": False, "error": "工具返回内容过长，请缩小查询范围"}, False
-            return result, True
+            content = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            if len(content.encode()) > 60000:
+                raise AppException(msg="工具返回内容过长，请缩小查询范围")
         except ValidationError:
-            return {"ok": False, "error": "工具参数格式错误，请根据工具定义修正参数"}, False
+            error = "工具参数格式错误，请根据工具定义修正参数"
         except TimeoutError:
-            return {"ok": False, "error": "工具执行超时，请稍后重试"}, False
+            error = "工具执行超时，请稍后重试"
         except AppException as exc:
-            return {"ok": False, "error": exc.msg}, False
+            error = exc.msg
         except Exception as exc:
             app_logger.warning(
-                "Agent 工具执行失败 tool={} error_type={}", tool.name, type(exc).__name__
+                "Agent 工具执行失败 tool={} error_type={}", call.function.name, type(exc).__name__
             )
-            return {"ok": False, "error": "工具执行失败，请稍后重试"}, False
+            error = "工具执行失败，请稍后重试"
+        if error is not None:
+            content = json.dumps({"ok": False, "error": error}, ensure_ascii=False)
+        return AgentStep(
+            "tool_end",
+            message=LLMMessage(
+                role="tool", name=call.function.name, tool_call_id=call.id, content=content
+            ),
+            tool_name=call.function.name,
+            tool_call_id=call.id,
+            success=error is None,
+            tool_arguments=arguments,
+        )

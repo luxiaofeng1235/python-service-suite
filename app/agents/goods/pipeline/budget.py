@@ -1,118 +1,83 @@
 """
 ============================================
-商品预算约束处理 - 预算提取与超支警告
+商品预算约束处理 - 总预算识别与组合估算
 ============================================
-从用户消息中提取预算金额，在总结阶段检查商品总价是否超支，
-生成约束警告供总结模型参考。
+区分单品价格和总预算，按独立购买需求各取一个有货规格计算参考金额。
 """
 
 import re
+from decimal import Decimal
 
-from app.schemas.agent.goods_data import ProductDTO
+from app.agents.goods.pipeline.search_strategy import SearchGroup
 
-_PRICE_RANGE_PATTERN = re.compile(
-    r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:-|–|—|~|～|到|至)\s*"
-    r"(\d+(?:\.\d+)?)\s*(?:元|块)?"
+_AMOUNT = r"\d+(?:\.\d+)?"
+_UNIT = r"\s*(?:元|块钱|块)?"
+_RANGE = r"\s*(?:-|–|—|~|～|到|至)\s*"
+_TOTAL = (
+    rf"(?P<amount>{_AMOUNT}){_UNIT}(?:{_RANGE}(?P<upper>{_AMOUNT}){_UNIT})?"
+    r"\s*(?:以内|以下|左右)?"
 )
-_BUDGET_RANGE_PATTERN = re.compile(
-    r"(?:总预算|预算|总共|一共|总价|控制在)[^\d]{0,12}"
-    r"(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:-|–|—|~|～|到|至)\s*"
-    r"(\d+(?:\.\d+)?)"
-)
-_PRICE_LIMIT_PATTERN = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:元|块(?:钱)?)?\s*(?:以上|以下|以内|左右)"
-)
-_EXPLICIT_BUDGET_PATTERN = re.compile(
-    r"预算|总共|一共|总价|以内搭配|以内组合|配一台|配一套|组合购买"
+_BUDGET = re.compile(r"(?:总预算|预算|总共|一共|总价|控制在)[^\d，。；,]{0,12}" + _TOTAL)
+_BUDGET_AFTER_COMBO = re.compile(r"(?:配一台|配一套|搭配一套)\s*" + _TOTAL)
+_BUDGET_BEFORE_COMBO = re.compile(_TOTAL + r"\s*(?:搭配|组合|配一台|配一套)")
+_UNIT_PRICE = re.compile(
+    rf"{_AMOUNT}{_UNIT}(?:{_RANGE}{_AMOUNT}|以上|以下|以内|左右)"
+    rf"|(?:不超过|不高于|低于|高于|至少|最多)\s*{_AMOUNT}"
 )
 
 
 class BudgetGuard:
-    """预算约束提取与超支警告生成。"""
+    """统一价格工具与推荐阶段对用户金额的解释。"""
 
     @staticmethod
-    def extract_budget(history: list) -> float | None:
-        """
-        从用户最新消息中提取预算约束。
+    def parse(message: str) -> tuple[Decimal | None, bool]:
+        """提取总预算和是否另有单品价格条件，显式预算区间取上限。"""
+        match = (
+            _BUDGET.search(message)
+            or _BUDGET_AFTER_COMBO.search(message)
+            or _BUDGET_BEFORE_COMBO.search(message)
+        )
+        if match:
+            remaining = message[: match.start()] + " " + message[match.end() :]
+            total = match["upper"] or match["amount"]
+            return Decimal(total), bool(_UNIT_PRICE.search(remaining))
+        if _UNIT_PRICE.search(message):
+            return None, True
+        amount = re.fullmatch(rf"\s*({_AMOUNT})\s*(?:元|块)\s*", message)
+        if amount:
+            return Decimal(amount[1]), False
+        return None, bool(re.search(rf"{_AMOUNT}\s*(?:元|块)", message))
 
-        支持格式："5000元"、"预算5000"、"不超过3000"、"5000以内"
-        """
-        for message in reversed(history):
-            if message.role == "user" and message.content:
-                content = message.content
-                budget_range = _BUDGET_RANGE_PATTERN.search(content)
-                if budget_range:
-                    try:
-                        return float(budget_range.group(2))
-                    except (ValueError, IndexError):
-                        pass
-
-                # 普通商品价格条件不代表总预算，避免总结阶段产生错误提醒。
-                has_explicit_budget = bool(_EXPLICIT_BUDGET_PATTERN.search(content))
-                price_limit = _PRICE_LIMIT_PATTERN.search(content)
-                if not has_explicit_budget and price_limit:
-                    trailing_content = content[price_limit.end() :].strip(" ，。.!！?？")
-                    is_lower_bound = "以上" in price_limit.group()
-                    if trailing_content or is_lower_bound:
-                        return None
-
-                content_without_price_ranges = _PRICE_RANGE_PATTERN.sub("", content)
-                patterns = [
-                    r"(?:总预算|预算)[^\d]*(\d+(?:\.\d+)?)",
-                    r"不超过[^\d]*(\d+(?:\.\d+)?)",
-                    r"(\d+(?:\.\d+)?)\s*以内",
-                    r"(\d+(?:\.\d+)?)\s*以下",
-                    r"(\d+(?:\.\d+)?)\s*左右",
-                    r"(\d+(?:\.\d+)?)\s*(?:元|块)",
-                ]
-                for pattern in patterns:
-                    match = re.search(pattern, content_without_price_ranges)
-                    if match:
-                        try:
-                            return float(match.group(1))
-                        except (ValueError, IndexError):
-                            continue
-                return None
-        return None
-
-    @staticmethod
-    def build_constraint_warning(products: list[ProductDTO], user_budget: float) -> str:
-        """
-        构建预算约束警告，供总结模型参考。
-
-        计算每个商品最低价格总和，超支时生成警告文本。
-        """
-        if not products:
+    @classmethod
+    def estimate(cls, message: str, groups: list[SearchGroup]) -> str:
+        """在本轮候选中按有库存的最低价估算，缺项或重复命中时不推算整套总价。"""
+        budget, _ = cls.parse(message)
+        if budget is None or not groups:
+            return ""
+        if re.search(r"对比|比较|哪个(?:好|更好|合适)|二选一|或者", message):
             return ""
 
-        min_prices: list[tuple[str, float]] = []
-        for product in products:
-            if product.skus:
-                lowest = min(float(sku.price) for sku in product.skus)
-                min_prices.append((product.name, lowest))
+        selected: dict[int, int] = {}
+        total = Decimal("0")
+        for group in groups:
+            if not group.products:
+                return "本轮未查齐所需商品，暂时无法估算整套金额。"
+            candidates = [
+                (sku.price, product.product_id, sku.sku_id)
+                for product in group.products
+                for sku in product.skus
+                if sku.stock > 0
+            ]
+            if not candidates:
+                return f"「{group.label[:60]}」暂无可购买的规格，无法估算整套金额。"
+            price, product_id, sku_id = min(candidates)
+            if product_id in selected:
+                return "多个需求命中了同一款商品，暂无法确认整套金额。"
+            selected[product_id] = sku_id
+            total += price
 
-        if not min_prices:
-            return ""
-
-        total = sum(price for _, price in min_prices)
-        all_min = min(price for _, price in min_prices)
-
-        warnings: list[str] = [f"【用户预算约束】用户预算为 {user_budget:.0f} 元。"]
-        has_warning = False
-
-        if total > user_budget:
-            over_amount = total - user_budget
-            over_percent = (over_amount / user_budget) * 100 if user_budget > 0 else 0
-            warnings.append(
-                f"注意：以上商品最低总价约 {total:.0f} 元，超出用户预算 {over_amount:.0f} 元 "
-                f"({over_percent:.0f}%)，请在推荐中明确说明这一点，并建议用户调整预算或选择更经济的方案。"
-            )
-            has_warning = True
-        elif all_min > user_budget:
-            warnings.append(
-                f"注意：部分商品最低售价超过 {user_budget:.0f} 元预算，"
-                "请说明当前查询结果可能超出预算，建议用户调整需求。"
-            )
-            has_warning = True
-
-        return "\n".join(warnings) if has_warning else ""
+        items = "、".join(f"商品 {pid}（SKU {sku}）" for pid, sku in selected.items())
+        note = f"按本轮每项需求各选一个最低价有货规格估算，{items}，合计 ¥{total:.2f}"
+        if total > budget:
+            return f"{note}，超出预算 ¥{total - budget:.2f}。"
+        return f"{note}，在 ¥{budget:.2f} 预算内。"

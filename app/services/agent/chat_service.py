@@ -7,7 +7,7 @@ Agent 聊天服务 - 会话归属与消息持久化
 
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from time import monotonic
 from uuid import uuid4
@@ -35,12 +35,12 @@ LEASE_CLEANUP_SECONDS = 60
 
 @dataclass
 class _RunState:
-    """Track only the records and partial text owned by one execution."""
+    """记录本轮助手消息、正在执行的工具及已输出的部分文本。"""
 
     session_id: str
     run_id: str
     assistant_id: int | None = None
-    tool_id: int | None = None
+    tool_ids: dict[str, int] = field(default_factory=dict)
     last_message_id: int | None = None
     content: str = ""
     content_bytes: int = 0
@@ -309,6 +309,8 @@ class AgentChatService:
                 )
             )
         elif step.type == "tool_start":
+            if not step.tool_call_id or step.tool_call_id in state.tool_ids:
+                raise AppException(msg="Agent 工具调用标识异常")
             row = ChatMessage(
                 session_id=state.session_id,
                 role="tool",
@@ -318,13 +320,13 @@ class AgentChatService:
             )
             db.add(row)
             await db.flush()
-            state.tool_id = row.id
+            state.tool_ids[step.tool_call_id] = row.id
         elif step.type == "tool_end":
-            if step.message is None or state.tool_id is None:
+            if step.message is None or step.tool_call_id not in state.tool_ids:
                 raise AppException(msg="Agent 工具结果状态异常")
             await db.execute(
                 update(ChatMessage)
-                .where(ChatMessage.id == state.tool_id)
+                .where(ChatMessage.id == state.tool_ids[step.tool_call_id])
                 .values(
                     content=step.message.content,
                     status=ChatMessageStatus.COMPLETED
@@ -333,6 +335,8 @@ class AgentChatService:
                 )
             )
         elif step.type == "done":
+            if state.tool_ids:
+                raise AppException(msg="Agent 仍有工具未完成")
             await db.execute(
                 update(ChatSession)
                 .where(ChatSession.id == state.session_id)
@@ -347,7 +351,7 @@ class AgentChatService:
             state.last_message_id, state.assistant_id = state.assistant_id, None
             state.content, state.content_bytes = "", 0
         elif step.type == "tool_end":
-            state.tool_id = None
+            del state.tool_ids[step.tool_call_id]
         if step.type == "done":
             state.finished = True
             return self._event(state, "done", message_id=state.last_message_id, usage=step.usage)
@@ -367,7 +371,7 @@ class AgentChatService:
         state: _RunState | None,
         status: ChatMessageStatus,
     ) -> None:
-        """Save partial output and release only the lease owned by this run."""
+        """保存部分回复，结束本轮全部在途工具并释放本轮租约。"""
         with anyio.CancelScope(shield=True):
             await db.rollback()
             if state is None or state.finished:
@@ -383,10 +387,10 @@ class AgentChatService:
                             status=status,
                         )
                     )
-                if state.tool_id is not None:
+                if state.tool_ids:
                     await db.execute(
                         update(ChatMessage)
-                        .where(ChatMessage.id == state.tool_id)
+                        .where(ChatMessage.id.in_(list(state.tool_ids.values())))
                         .values(status=status)
                     )
                 await db.execute(

@@ -45,6 +45,7 @@ class IndexBatch(GoodsDataModel):
     items: list[IndexDocument] = Field(default_factory=list, description="本批商品索引资料")
     next_after_id: int = Field(0, ge=0, description="下批查询使用的商品 ID 游标")
     has_more: bool = Field(False, description="是否还有下一批资料")
+    sync_start: datetime | None = Field(None, description="首次读取前的数据库时间，作为增量起点")
 
 
 class VectorHit(GoodsDataModel):

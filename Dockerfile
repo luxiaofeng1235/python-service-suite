@@ -3,7 +3,7 @@ ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple/
 
 # ==================== Build Stage ====================
-FROM python:3.13-slim AS builder
+FROM python:3.14-slim AS builder
 
 ARG APT_MIRROR
 ARG PIP_INDEX
@@ -31,7 +31,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --timeout 120 --retries 5 --user -r requirements.txt
 
 # ==================== Runtime Stage ====================
-FROM python:3.13-slim AS runtime
+FROM python:3.14-slim AS runtime
 
 ARG APT_MIRROR
 

@@ -1,6 +1,6 @@
 """
 ============================================
-商品事实格式化 - 工具结果解析与输出 formatting
+商品事实格式化 - 工具结果解析与输出
 ============================================
 解析工具返回的 JSON 结果，校验商品事实结构，
 格式化价格库存文本，生成无匹配时的兜底答复。
@@ -107,8 +107,10 @@ class FactsFormatter:
                 "category_name": product.category_name,
                 "description": product.description[:MAX_SUMMARY_DESCRIPTION_CHARS],
                 "spec_type": product.spec_type,
+                "availability": product.availability,
                 "specifications": [
-                    sku.spec_name for sku in product.skus[:MAX_SUMMARY_SPECIFICATIONS]
+                    {"sku_id": sku.sku_id, "name": sku.spec_name, "in_stock": sku.stock > 0}
+                    for sku in product.skus[:MAX_SUMMARY_SPECIFICATIONS]
                 ],
             }
             for product in products

@@ -94,57 +94,54 @@ class GoodsVectorService:
             await self._run_sync(self._open)
             await self._build(load_batch)
 
-    async def sync_incremental(self, documents: Sequence[IndexDocument], last_sync_time: datetime | None = None) -> int:
-        """
-        增量同步商品到索引，返回同步的商品数量。
-
-        参数:
-            documents: 需要同步的商品索引文档列表。
-            last_sync_time: 本次同步时间，同步完成后会保存到 collection metadata。
-
-        返回:
-            成功同步的商品数量。
-        """
-        if not documents:
+    async def sync_incremental(
+        self,
+        documents: Sequence[IndexDocument],
+        last_sync_time: datetime | None = None,
+        *,
+        last_sync_id: int = 0,
+        removed_ids: Sequence[int] = (),
+    ) -> int:
+        """在同一新集合内更新商品、移除下架商品，并随完整集合发布同步游标。"""
+        if not documents and not removed_ids:
             return 0
-
-        await self._run_sync(self._open)
-        if self._active is None:
-            raise AppException(msg="索引尚未初始化，无法增量同步")
-
-        # 将 last_sync_time 转换为 ISO 格式字符串
-        last_sync_time_str = last_sync_time.isoformat() if last_sync_time else None
-
+        if any(type(value) is not int or value <= 0 for value in removed_ids):
+            raise AppException(msg="商品索引 ID 错误")
+        cursor = (last_sync_time, last_sync_id) if last_sync_time is not None else None
         async with self._maintenance_lock:
-            async with self._copy_for_update(new_last_sync_time=last_sync_time_str) as collection:
-                await self._upsert_documents(collection, documents)
-                count = await self._run_sync(collection.count)
-                app_logger.info("增量同步完成，当前索引商品数量={}，同步时间={}", count, last_sync_time)
-
+            await self._run_sync(self._open)
+            async with self._copy_for_update(cursor) as collection:
+                if documents:
+                    await self._upsert_documents(collection, documents)
+                if removed_ids:
+                    ids = [f"prod_{value}" for value in dict.fromkeys(removed_ids)]
+                    await self._run_sync(collection.delete, ids=ids)
         return len(documents)
 
-    async def get_last_sync_time(self) -> datetime | None:
-        """
-        从 collection metadata 中读取上次同步时间。
-
-        返回:
-            上次同步时间，如果不存在则返回 None。
-        """
+    async def get_sync_cursor(self) -> tuple[datetime, int] | None:
+        """读取已发布游标，旧索引从上次时间所在秒的起点重新检查。"""
         await self._run_sync(self._open)
         if self._active is None:
             return None
-
+        metadata = self._active.metadata or {}
+        timestamp = metadata.get("last_sync_time")
+        if not timestamp:
+            return None
         try:
-            collection = self._active
-            # collection.metadata 是 collection 级元数据，不是 document 级
-            metadata = collection.metadata or {}
-            last_sync_str = metadata.get("last_sync_time")
-            if last_sync_str:
-                return datetime.fromisoformat(last_sync_str)
-        except Exception as exc:
-            app_logger.warning("读取上次同步时间失败: {}", exc)
+            updated = datetime.fromisoformat(timestamp)
+        except (TypeError, ValueError) as exc:
+            raise AppException(msg="商品索引同步时间无效，请重建索引") from exc
+        product_id = metadata.get("last_sync_id")
+        if product_id is None:
+            return updated.replace(microsecond=0), 0
+        if type(product_id) is not int or product_id < 0:
+            raise AppException(msg="商品索引同步游标无效，请重建索引")
+        return updated, product_id
 
-        return None
+    async def get_last_sync_time(self) -> datetime | None:
+        """兼容只读取同步时间的内部调用。"""
+        cursor = await self.get_sync_cursor()
+        return cursor[0] if cursor else None
 
     async def search(
         self,
@@ -184,23 +181,12 @@ class GoodsVectorService:
         )
 
     async def upsert(self, documents: Sequence[IndexDocument]) -> None:
-        """内部覆盖索引资料，不写商品数据库，不作为商品修改接口。"""
-        if not documents:
-            return
-        async with self._maintenance_lock:
-            async with self._copy_for_update() as collection:
-                await self._upsert_documents(collection, documents)
+        """手动同步保留增量游标。"""
+        await self.sync_incremental(documents)
 
     async def delete(self, product_ids: Sequence[int]) -> None:
-        """内部移除下架或已删除商品的向量，重复删除保持幂等。"""
-        if not product_ids:
-            return
-        if any(type(value) is not int or value <= 0 for value in product_ids):
-            raise AppException(msg="商品索引 ID 错误")
-        async with self._maintenance_lock:
-            async with self._copy_for_update() as collection:
-                ids = [f"prod_{value}" for value in dict.fromkeys(product_ids)]
-                await self._run_sync(collection.delete, ids=ids)
+        """移除下架或已删除商品的向量，重复删除保持幂等。"""
+        await self.sync_incremental([], removed_ids=product_ids)
 
     async def aclose(self) -> None:
         """停止新操作并等待已提交的同步操作结束，不假设取消能停止线程。"""
@@ -214,20 +200,21 @@ class GoodsVectorService:
             self._client = None
 
     @asynccontextmanager
-    async def _copy_for_update(self, new_last_sync_time: str | None = None) -> AsyncIterator["Collection"]:
+    async def _copy_for_update(
+        self, cursor: tuple[datetime, int] | None = None
+    ) -> AsyncIterator["Collection"]:
         """复制已有向量后维护新代，失败时不暴露半批覆盖，也不重新向量化旧商品。"""
         source = self._require_active()
         abandoned = threading.Event()
         try:
             async with asyncio.timeout(settings.GOODS_INDEX_TIMEOUT):
-                # 如果有新的 last_sync_time，使用它；否则保留旧的
-                last_sync_time = new_last_sync_time or (source.metadata or {}).get("last_sync_time")
-                
+                if cursor is None:
+                    cursor = await self.get_sync_cursor()
                 target = await self._run_sync(self._create_generation)
                 await self._run_sync(self._copy_generation, source, target, abandoned)
                 yield target
                 count = await self._run_sync(target.count)
-                await self._run_sync(self._publish, target, count, abandoned, last_sync_time)
+                await self._run_sync(self._publish, target, count, abandoned, cursor)
                 self._active = target
         except TimeoutError as exc:
             raise AppException(msg="商品索引同步超时，请稍后重试") from exc
@@ -245,10 +232,13 @@ class GoodsVectorService:
                 collection = await self._run_sync(self._create_generation)
                 after_id = 0
                 indexed_count = 0
+                cursor = None
                 while True:
                     batch = await load_batch(after_id=after_id, limit=batch_size)
                     if not isinstance(batch, IndexBatch):
                         raise AppException(msg="商品索引批次格式错误")
+                    if after_id == 0 and batch.sync_start is not None:
+                        cursor = (batch.sync_start, 0)
                     ids = [item.product_id for item in batch.items]
                     if ids != sorted(set(ids)) or any(value <= after_id for value in ids):
                         raise AppException(msg="商品索引批次游标错误")
@@ -264,7 +254,7 @@ class GoodsVectorService:
                         raise AppException(msg="商品索引批次游标未前进")
                     after_id = batch.next_after_id
                 # 取消在此之前到达时不会发布；线程中也会核对完整写入数量。
-                await self._run_sync(self._publish, collection, indexed_count, abandoned)
+                await self._run_sync(self._publish, collection, indexed_count, abandoned, cursor)
                 self._active = collection
                 app_logger.info("商品向量索引已就绪，商品数量={}", indexed_count)
         except TimeoutError as exc:
@@ -368,7 +358,7 @@ class GoodsVectorService:
         collection: "Collection",
         expected_count: int,
         abandoned: threading.Event,
-        last_sync_time: str | None = None,
+        cursor: tuple[datetime, int] | None = None,
     ) -> None:
         """核验数量并提交完成标记；半成品永远不具备可加载的标记。"""
         if self._closed or abandoned.is_set():
@@ -377,16 +367,15 @@ class GoodsVectorService:
             raise AppException(msg="商品索引数量不一致，请重新初始化")
         if abandoned.is_set():
             raise AppException(msg="商品索引构建已结束，本次结果未发布")
-        
-        # 构建新的 metadata，保留 last_sync_time
+
         new_metadata = {
             **(collection.metadata or {}),
             "ready": True,
             "indexed_count": expected_count,
         }
-        if last_sync_time is not None:
-            new_metadata["last_sync_time"] = last_sync_time
-        
+        if cursor is not None:
+            new_metadata["last_sync_time"] = cursor[0].isoformat()
+            new_metadata["last_sync_id"] = cursor[1]
         collection.modify(metadata=new_metadata)
 
     @staticmethod

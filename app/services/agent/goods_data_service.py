@@ -61,6 +61,8 @@ class GoodsDataService:
             raise AppException(
                 msg=f"商品索引批次大小必须在 1 到 {GoodsDataService.MAX_INDEX_BATCH_SIZE} 之间"
             )
+        # 全量建库可能跨过多次写入。增量从读取首批前的整秒开始，覆盖建库期间的变更。
+        sync_start = await GoodsDataService.sync_cutoff(db) if after_id == 0 else None
         rows = await GoodsDataService._read_rows(
             db,
             GoodsDataService._index_statement()
@@ -74,39 +76,44 @@ class GoodsDataService:
             items=documents,
             next_after_id=documents[-1].product_id if documents else after_id,
             has_more=len(rows) > limit,
+            sync_start=sync_start,
         )
+
+    @staticmethod
+    async def sync_cutoff(db: AsyncSession) -> datetime:
+        """以数据库当前整秒为本次同步上界，当前秒仍可能有写入，留待下轮。"""
+        now = await db.scalar(select(func.now()))
+        if not isinstance(now, datetime):
+            raise AppException(msg="无法获取数据库同步时间")
+        return now.replace(microsecond=0)
 
     @staticmethod
     async def get_changed_products(
         db: AsyncSession,
         *,
         since: datetime,
-        limit: int = 1000,
-    ) -> list[int]:
-        """
-        获取指定时间后变更的商品 ID 列表。
-
-        参数:
-            db: 数据库会话。
-            since: 查询此时间之后变更的商品。
-            limit: 最多返回的商品数量。
-
-        返回:
-            变更的商品 ID 列表。
-        """
-        if not isinstance(since, datetime):
+        after_id: int,
+        before: datetime,
+        limit: int,
+    ) -> list[tuple[datetime, int]]:
+        """按更新时间和商品 ID 翻页，返回读取时的游标，包含下架记录。"""
+        if not isinstance(since, datetime) or not isinstance(before, datetime):
             raise AppException(msg="同步时间参数类型错误")
-        if not isinstance(limit, int) or not 1 <= limit <= 10000:
-            raise AppException(msg="同步数量必须在 1 到 10000 之间")
-        
+        if type(after_id) is not int or after_id < 0 or not 1 <= limit <= 10000:
+            raise AppException(msg="商品同步游标或批次大小无效")
+
+        updated = GoodsProduct.updated_at
         rows = await GoodsDataService._read_rows(
             db,
-            select(GoodsProduct.id)
-            .where(GoodsProduct.updated_at > since)
-            .order_by(GoodsProduct.updated_at.asc())
+            select(updated, GoodsProduct.id)
+            .where(
+                (updated > since) | ((updated == since) & (GoodsProduct.id > after_id)),
+                updated < before,
+            )
+            .order_by(updated.asc(), GoodsProduct.id.asc())
             .limit(limit),
         )
-        return [row[0] for row in rows]
+        return [(timestamp, product_id) for timestamp, product_id in rows]
 
     @staticmethod
     async def get_index_documents(
@@ -185,23 +192,22 @@ class GoodsDataService:
         brand_id: int | None = None,
         limit: int = 10,
     ) -> list[ProductDTO]:
-        """
-        关键词搜索商品，支持商品名称、品牌、类目的模糊匹配。
+        """独立关键词查询返回核验后的完整商品资料。"""
+        ids = await GoodsDataService.keyword_search_ids(db, query, brand_id=brand_id, limit=limit)
+        return await GoodsDataService.get_products(db, ids, brand_id=brand_id)
 
-        用于与向量搜索结合，实现混合检索。
-
-        参数:
-            db: 数据库会话。
-            query: 搜索关键词。
-            brand_id: 可选品牌约束。
-            limit: 最多返回的商品数量。
-
-        返回:
-            匹配的商品列表，按相关性排序。
-        """
+    @staticmethod
+    async def keyword_search_ids(
+        db: AsyncSession,
+        query: str,
+        *,
+        brand_id: int | None = None,
+        limit: int = 10,
+    ) -> list[int]:
+        """混合检索只读取关键词候选 ID，融合排序后统一回查规格和库存。"""
         if not isinstance(query, str) or not query.strip():
             return []
-        if limit <= 0 or limit > 100:
+        if limit <= 0 or limit > GoodsDataService.MAX_PRODUCT_IDS:
             raise AppException(msg="关键词搜索数量必须在 1 到 100 之间")
 
         # 构建关键词匹配条件（名称、品牌、类目包含关键词）
@@ -217,30 +223,19 @@ class GoodsDataService:
         if brand_id is not None:
             conditions.append(GoodsProduct.brand_id == brand_id)
 
+        # 先按商品聚合，避免多规格商品占满行数限额，保留稳定的召回顺序。
         statement = (
-            select(GoodsProduct, GoodsBrand.name, GoodsCategory.name, GoodsSku)
+            select(GoodsProduct.id)
             .outerjoin(GoodsBrand, GoodsBrand.id == GoodsProduct.brand_id)
             .outerjoin(GoodsCategory, GoodsCategory.id == GoodsProduct.category_id)
-            .outerjoin(
-                GoodsSku,
-                and_(GoodsSku.product_id == GoodsProduct.id, GoodsSku.status == 1),
-            )
-            .where(*conditions)
-            .order_by(GoodsProduct.id.asc(), GoodsSku.id.asc())
-            .limit(limit * 3)  # 多读一些，后面去重
-            .execution_options(populate_existing=True)
+            .join(GoodsSku, GoodsSku.product_id == GoodsProduct.id)
+            .where(*conditions, GoodsSku.status == 1)
+            .group_by(GoodsProduct.id)
+            .order_by(func.min(GoodsSku.price).asc(), GoodsProduct.id.asc())
+            .limit(limit)
         )
         rows = await GoodsDataService._read_rows(db, statement)
-        queried_at = TimeUtil.get_date().astimezone(ZoneInfo(settings.AGENT_TIMEZONE))
-        products = GoodsDataService._assemble_products(rows, [], queried_at)
-        # 按 SKU 最低价格排序，返回前 limit 个
-        products_with_price = []
-        for p in products:
-            if p.skus:
-                min_price = min(float(sku.price) for sku in p.skus)
-                products_with_price.append((p, min_price))
-        products_with_price.sort(key=lambda x: x[1])
-        return [p for p, _ in products_with_price[:limit]]
+        return [row[0] for row in rows]
 
     @staticmethod
     async def get_products_by_price(

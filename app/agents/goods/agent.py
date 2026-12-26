@@ -9,17 +9,18 @@ from collections.abc import Awaitable, Callable
 
 from pydantic import JsonValue
 
-from app.agents.goods.prompts import (
-    GOODS_INTRODUCTION_PROMPT,
-    GOODS_SUMMARY_PROMPT,
-    GOODS_SYSTEM_PROMPT,
-)
-from app.agents.goods.runner import (
+from app.agents.goods.pipeline.planner import (
     PRICE_TOOL_NAME,
     PRODUCT_TOOL_NAME,
     SEARCH_TOOL_NAME,
-    GoodsRunner,
 )
+from app.agents.goods.prompts import (
+    GOODS_INTRODUCTION_PROMPT,
+    GOODS_PLANNING_PROMPT,
+    GOODS_SUMMARY_PROMPT,
+    GOODS_SYSTEM_PROMPT,
+)
+from app.agents.goods.runner import GoodsRunner
 from app.agents.llm import create_llm
 from app.agents.llm.base import LLMAdapter
 from app.agents.runtime import AgentTool, FunctionCallingRunner
@@ -88,7 +89,7 @@ def create_goods_agent(
     # 任务规划运行器：分析复杂需求，生成分步执行计划
     planning = FunctionCallingRunner(
         name="goods_planning",
-        system_prompt="你是商品查询任务规划助手。分析用户需求，分解为具体的工具调用步骤。只输出 JSON 数组，不要其他文字。",
+        system_prompt=GOODS_PLANNING_PROMPT,
         llm=adapter,
         tools=(),
         max_tool_rounds=0,
